@@ -9,6 +9,7 @@ Widgets
 
    widgets/scoring-sheet
    widgets/scoring-sheet-viewer
+   widgets/kmeans-flow
 
 
 Indices and tables

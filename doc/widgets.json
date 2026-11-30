@@ -23,6 +23,18 @@
         "visualization",
         "scoring sheet viewer"
        ]
+      },
+      {
+       "text": "k-Means Flow",
+       "doc": "widgets/kmeans-flow.md",
+       "icon": "../orangecontrib/prototypes/widgets/icons/kmeans_flow.svg",
+       "keywords": [
+        "prototypes",
+        "clustering",
+        "k-means",
+        "flow",
+        "sankey"
+       ]
       }
      ]
     ]
