@@ -64,9 +64,9 @@ if __name__ == '__main__':
         },
         install_requires=[
             'Orange3>=3.37.0',
-            'scipy>=1.9.2',
+            'scipy>=1.11.2',
             'AnyQt>=0.2.0',
-            'pandas>=1.5.1',
+            'pandas>=2.1.1',
             'openai>=1',
             'tiktoken',
         ],
