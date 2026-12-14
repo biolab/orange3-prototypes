@@ -703,15 +703,18 @@ class TestOWKMeansFlow(WidgetTest):
         w = self.widget
         heart = Table("heart_disease")
         self.send_and_wait(heart)
-        domain_order = [a.name for a in heart.domain.attributes]
+        class_name = heart.domain.class_var.name
+        domain_order = [class_name] + [a.name for a in heart.domain.attributes]
         self.assertEqual(self.color_var_names(), domain_order)
         attr = heart.domain["age"]
         self.select_color_var(attr)
 
         w.controls.order_color_by_relevance.setChecked(True)
         scores = kmf.feature_relevance(heart, heart.domain.attributes, w.labels[8])
-        self.assertEqual(self.color_var_names()[0],
-                         heart.domain.attributes[np.argmax(scores)].name)
+        # class variable stays first; features are ordered within their group
+        self.assertEqual(self.color_var_names()[:2],
+                         [class_name,
+                          heart.domain.attributes[np.argmax(scores)].name])
         self.assertEqual(sorted(self.color_var_names()), sorted(domain_order))
         self.assertIs(w.color_feature, attr)
 
@@ -725,7 +728,37 @@ class TestOWKMeansFlow(WidgetTest):
 
         w.controls.order_color_by_relevance.setChecked(False)
         self.assertEqual(self.color_var_names(),
-                         [a.name for a in self.iris.domain.attributes])
+                         [self.iris.domain.class_var.name]
+                         + [a.name for a in self.iris.domain.attributes])
+
+    def test_color_by_class_and_metas(self):
+        from Orange.data import Domain, StringVariable
+        w = self.widget
+        iris = self.iris
+        domain = iris.domain
+        # class and petal width as metas, plus a string meta that is skipped
+        data = iris.transform(Domain(
+            domain.attributes[:3], domain.class_var,
+            [domain.attributes[3], StringVariable("name")]))
+        with data.unlocked(data.metas):
+            data.metas[:, 1] = "x"
+        self.send_and_wait(data)
+        self.assertEqual(
+            self.color_var_names(),
+            ["iris", "sepal length", "sepal width", "petal length", "petal width"])
+        separators = [i for i, v in enumerate(w.color_vars)
+                      if not isinstance(v, Variable) and v is not None]
+        self.assertEqual(len(separators), 3)
+
+        # coloring by class and meta works, also with ordering by relevance
+        for var in (domain.class_var, domain.attributes[3]):
+            self.select_color_var(var)
+            self.assertIs(w.color_feature, var)
+            colors = {box.brush().color().rgb() for box in w.scene.boxes.values()}
+            self.assertGreater(len(colors), 1)
+        w.controls.order_color_by_relevance.setChecked(True)
+        self.assertIs(w.color_feature, domain.attributes[3])
+        self.assertEqual(self.color_var_names()[0], "iris")
 
     def test_cluster_box_pens(self):
         box = ClusterBoxItem((2, 0), QRectF(0, 0, 40, 20))
@@ -822,6 +855,162 @@ class TestOWKMeansFlow(WidgetTest):
         self.assertEqual(
             next(iter(w2.scene.flows.values())).pen().color().alpha(), 200)
         w2.onDeleteWidget()
+
+    def test_subset(self):
+        from AnyQt.QtWidgets import QGraphicsTextItem
+        w = self.widget
+        iris = self.iris
+        subset = iris[::3]
+        self.send_signal(w.Inputs.data_subset, subset)  # before data
+        self.assertIsNone(w.subset_mask)
+        self.send_and_wait(iris)
+        mask = np.zeros(len(iris), dtype=bool)
+        mask[::3] = True
+        np.testing.assert_equal(w.subset_mask, mask)
+        self.assertFalse(w.Warning.subset_independent.is_shown())
+        self.assertFalse(w.Warning.subset_not_subset.is_shown())
+
+        # boxes: fraction of subset instances
+        for (k, c), box in w.scene.boxes.items():
+            in_cluster = w.labels[k] == c
+            self.assertAlmostEqual(box.subset_fraction,
+                                   mask[in_cluster].sum() / in_cluster.sum())
+            self.assertIn(f"Subset: {mask[in_cluster].sum()} of {box.size}",
+                          box.toolTip())
+        # flows: strand width proportional to subset instances in flow
+        for (k, i, k1, j), flow in w.scene.flows.items():
+            count = (mask & (w.labels[k] == i) & (w.labels[k1] == j)).sum()
+            self.assertIn(f"Subset: {count}", flow.toolTip())
+            if count:
+                self.assertGreater(flow._subset_width, 0)
+                self.assertLessEqual(flow._subset_width, flow._width)
+            else:
+                self.assertEqual(flow._subset_width, 0)
+
+        texts = {item.toPlainText() for item in w.scene.items()
+                 if isinstance(item, QGraphicsTextItem)}
+        self.assertIn("Data subset", texts)
+
+        # selection and outputs are not affected
+        w.scene.item_clicked.emit((2, 0), Qt.NoModifier)
+        self.assertEqual(len(self.get_output(w.Outputs.selected_data)),
+                         (w.labels[2] == 0).sum())
+
+        # survives redraw and color change
+        w.controls.show_silhouette.setChecked(True)
+        self.select_color_var(iris.domain["petal length"])
+        self.assertIsNotNone(w.scene.boxes[(2, 0)].subset_fraction)
+        w.send_report()
+
+        # removing subset
+        self.send_signal(w.Inputs.data_subset, None)
+        self.assertIsNone(w.subset_mask)
+        self.assertTrue(all(box.subset_fraction is None
+                            for box in w.scene.boxes.values()))
+        self.assertTrue(all(flow._subset_width == 0
+                            for flow in w.scene.flows.values()))
+        self.assertNotIn("Subset", w.scene.boxes[(2, 0)].toolTip())
+
+    def test_subset_warnings(self):
+        w = self.widget
+        iris = self.iris
+        self.send_and_wait(iris[:100])
+        self.send_signal(w.Inputs.data_subset, iris[90:110])
+        self.assertTrue(w.Warning.subset_not_subset.is_shown())
+        self.assertEqual(w.subset_mask.sum(), 10)
+
+        self.send_signal(w.Inputs.data_subset, iris[120:])
+        self.assertTrue(w.Warning.subset_independent.is_shown())
+        self.assertFalse(w.Warning.subset_not_subset.is_shown())
+        self.assertIsNone(w.subset_mask)
+
+        # same values, different instances (ids)
+        self.send_signal(w.Inputs.data_subset, Table.from_numpy(
+            iris.domain, iris.X[:10], iris.Y[:10]))
+        self.assertTrue(w.Warning.subset_independent.is_shown())
+
+        # warnings survive reclustering, and are cleared with data removal
+        self.set_k(k_max=10)
+        self.assertTrue(w.Warning.subset_independent.is_shown())
+        self.send_signal(w.Inputs.data, None)
+        self.assertFalse(w.Warning.subset_independent.is_shown())
+
+    def test_subset_box_paint(self):
+        from AnyQt.QtGui import QImage, QPainter
+
+        def paint(color):
+            box = ClusterBoxItem((2, 0), QRectF(0, 0, 40, 100), 10)
+            box.set_fill_color(color)
+            box.setPen(color)
+            box.set_subset_fraction(0.3)
+            image = QImage(40, 100, QImage.Format_RGB32)
+            image.fill(Qt.white)
+            painter = QPainter(image)
+            box.paint(painter, None)
+            painter.end()
+            return [[QColor(image.pixel(x, y)).getRgb()[:3] for x in range(2, 38)]
+                    for y in range(100)]
+
+        # dark fill: white hatch at the bottom 30%, plain fill above
+        pixels = paint(QColor(0, 0, 160))
+        self.assertTrue(all(p == (0, 0, 160) for row in pixels[2:68] for p in row))
+        hatched = [p for row in pixels[72:98] for p in row]
+        self.assertTrue(any(p[0] > 200 for p in hatched))
+        self.assertTrue(any(p == (0, 0, 160) for p in hatched))
+        # light fill: dark hatch
+        pixels = paint(QColor(240, 240, 200))
+        self.assertTrue(any(p[0] < 100 for row in pixels[72:98] for p in row))
+
+    def test_legend(self):
+        from AnyQt.QtWidgets import QGraphicsTextItem
+        w = self.widget
+        self.assertTrue(w.show_legend)
+        self.send_and_wait(self.iris)
+        scene = w.scene
+
+        def texts():
+            return {item.toPlainText() for item in scene.items()
+                    if isinstance(item, QGraphicsTextItem)}
+
+        bottom = max(box.rect().bottom() for box in scene.boxes.values())
+
+        def legend_below():
+            self.assertTrue(scene._legend_items)
+            self.assertTrue(all(item.sceneBoundingRect().top() > bottom
+                                for item in scene._legend_items))
+            self.assertGreaterEqual(
+                scene.sceneRect().bottom(),
+                max(item.sceneBoundingRect().bottom()
+                    for item in scene._legend_items))
+
+        # no color, no legend
+        self.assertFalse(scene._legend_items)
+
+        self.select_color_var(self.iris.domain["petal length"])
+        legend_below()
+        self.assertIn("Mean petal length", texts())
+
+        self.select_color_var(SILHOUETTE)
+        legend_below()
+        self.assertIn("Silhouette", texts())
+
+        heart = Table("heart_disease")
+        self.send_and_wait(heart)
+        bottom = max(box.rect().bottom() for box in scene.boxes.values())
+        var = heart.domain["chest pain"]
+        self.select_color_var(var)
+        legend_below()
+        self.assertTrue({"chest pain", *var.values} <= texts())
+
+        w.controls.show_legend.setChecked(False)
+        self.assertFalse(scene._legend_items)
+        self.assertNotIn("chest pain", texts())
+        w.controls.show_legend.setChecked(True)
+        self.assertIn("chest pain", texts())
+
+        # legend survives redraws
+        w.controls.show_silhouette.setChecked(True)
+        self.assertIn("chest pain", texts())
 
     def test_silhouette_display(self):
         from AnyQt.QtWidgets import QGraphicsTextItem
