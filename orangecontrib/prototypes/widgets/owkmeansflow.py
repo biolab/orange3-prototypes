@@ -4,7 +4,7 @@ of cluster boxes connected by flows of instances that move between clusters.
 
 Computation is in orangecontrib.prototypes.kmeansflow.
 """
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 import numpy as np
 import scipy.sparse as sp
@@ -12,10 +12,12 @@ import matplotlib
 
 from AnyQt.QtCore import Qt, QLineF, QPointF, QRectF, QSize, pyqtSignal as Signal
 from AnyQt.QtGui import (
-    QBrush, QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPen,
+    QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath,
+    QPainterPathStroker, QPen,
 )
 from AnyQt.QtWidgets import (
-    QGraphicsPathItem, QGraphicsRectItem, QGraphicsTextItem, QGraphicsView,
+    QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsTextItem,
+    QGraphicsView,
     QSizePolicy,
 )
 
@@ -75,12 +77,62 @@ FLOW_SELECTED_COLOR = QColor(255, 165, 0, 220)
 BOX_PEN = QPen(QColor(128, 128, 128), 1)
 BOX_HOVER_PEN = QPen(QColor(80, 80, 80), 2, Qt.DashLine)
 BOX_SELECTED_PEN = QPen(QColor(255, 165, 0), 4)
+# With a data subset, the part of a box with subset instances is hatched;
+# hatching (unlike shades of color) is visible also to color-blind users
+HATCH_SPACING = 5
+HATCH_WIDTH = 1.2
+SUBSET_FLOW_COLOR = QColor(70, 70, 70, 160)
+
+
+def hatch_color(color: QColor) -> QColor:
+    """Dark hatch on light colors, white on dark ones, for contrast"""
+    luminance = (0.299 * color.red() + 0.587 * color.green()
+                 + 0.114 * color.blue()) / 255
+    return QColor(40, 40, 40) if luminance > 0.55 else QColor(255, 255, 255)
+
+
+def paint_hatch(painter: QPainter, rect: QRectF, color: QColor):
+    """Diagonal lines over `rect`, contrasting with fill `color`"""
+    if rect.height() <= 0 or rect.width() <= 0:
+        return
+    painter.save()
+    painter.setClipRect(rect, Qt.IntersectClip)
+    pen = QPen(hatch_color(color), HATCH_WIDTH)
+    pen.setCapStyle(Qt.FlatCap)
+    painter.setPen(pen)
+    height = rect.height()
+    x = rect.left() - height
+    while x < rect.right():
+        painter.drawLine(QPointF(x, rect.bottom()), QPointF(x + height, rect.top()))
+        x += HATCH_SPACING
+    painter.restore()
+
+
+class ContinuousLegend(NamedTuple):
+    """Color scale from `vmin` to `vmax`; `colors` is an (n, 3) array of RGB
+    bytes, evenly spaced along the scale."""
+    title: str
+    vmin: float
+    vmax: float
+    colors: np.ndarray
+
+
+class DiscreteLegend(NamedTuple):
+    title: str
+    items: List[Tuple[str, QColor]]
+    hatched: Tuple[bool, ...] = ()  # which items' swatches are hatched
+
+
+Legend = Union[ContinuousLegend, DiscreteLegend]
 
 
 class ClusterBoxItem(QGraphicsRectItem):
-    def __init__(self, key: Key, rect: QRectF):
+    def __init__(self, key: Key, rect: QRectF, size: int = 0):
         super().__init__(rect)
         self.key = key
+        self.size = size  # number of instances in the cluster
+        # Proportion of cluster's instances in data subset; None if no subset
+        self.subset_fraction: Optional[float] = None
         self._selected = False
         self._hovered = False
         self.setAcceptHoverEvents(True)
@@ -88,6 +140,29 @@ class ClusterBoxItem(QGraphicsRectItem):
 
     def set_fill_color(self, color: QColor):
         self.setBrush(QBrush(color))
+
+    def set_subset_fraction(self, fraction: Optional[float]):
+        self.subset_fraction = fraction
+        self.update()
+
+    def paint(self, painter, option, widget=None):
+        rect = self.rect()
+        color = self.brush().color()
+        fraction = self.subset_fraction
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color)
+        painter.drawRect(rect)
+        if fraction:  # subset part at the bottom is hatched
+            top = rect.bottom() - rect.height() * fraction
+            paint_hatch(painter, QRectF(rect.left(), top, rect.width(),
+                                        rect.bottom() - top), color)
+            if fraction < 1:  # line marking the level
+                painter.setPen(QPen(hatch_color(color), 1))
+                painter.drawLine(QPointF(rect.left(), top),
+                                 QPointF(rect.right(), top))
+        painter.setPen(self.pen())
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(rect)
 
     def set_selected(self, selected: bool):
         self._selected = selected
@@ -107,6 +182,12 @@ class ClusterBoxItem(QGraphicsRectItem):
         self._update_pen()
 
 
+class HatchedRectItem(QGraphicsRectItem):
+    def paint(self, painter, option, widget=None):
+        super().paint(painter, option, widget)
+        paint_hatch(painter, self.rect(), self.brush().color())
+
+
 class FlowPathItem(QGraphicsPathItem):
     MIN_PICK_WIDTH = 6  # thin flows are hard to hit with the mouse
 
@@ -115,6 +196,7 @@ class FlowPathItem(QGraphicsPathItem):
         super().__init__(path)
         self.key = key
         self._width = width
+        self._subset_width = 0.  # width of the strand of subset instances
         self._color = QColor(FLOW_COLOR)
         self._color.setAlpha(alpha)
         self._selected = False
@@ -133,6 +215,17 @@ class FlowPathItem(QGraphicsPathItem):
         width = self._width * 1.2 if self._hovered else self._width
         self.setPen(QPen(color, width))
         self.setZValue(-0.5 if self._selected or self._hovered else -1)
+
+    def set_subset_width(self, width: float):
+        self._subset_width = min(width, self._width)
+        self.update()
+
+    def paint(self, painter, option, widget=None):
+        super().paint(painter, option, widget)
+        if self._subset_width > 0:
+            painter.setPen(QPen(SUBSET_FLOW_COLOR, self._subset_width))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(self.path())
 
     def shape(self):
         stroker = QPainterPathStroker()
@@ -163,6 +256,11 @@ class FlowScene(GraphicsScene):
     COLUMN_SPACING = 120
     COLUMN_HEIGHT = 200
     MAX_FLOW_WIDTH = 60
+    LEGEND_SPACING = 15
+    LEGEND_BAR_WIDTH = 160
+    LEGEND_BAR_HEIGHT = 12
+    LEGEND_SWATCH = 10
+    LEGEND_MIN_WIDTH = 300
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -173,11 +271,17 @@ class FlowScene(GraphicsScene):
         # sizes change
         self.orders: Dict[int, List[int]] = {}
         self._orders_for = None  # (ks, min_flow) for which orders were computed
+        self._legend_items: List[QGraphicsItem] = []
+        self._plot_rect = QRectF()  # scene rect without legend
+        self._plot_bottom = 0.
+        self._n_instances = 0
+        self._flow_tooltips: Dict[Key, str] = {}
         # Visual settings
         self.font_family = QFont().family()
         self.title = ""
         self.title_font = {"size": QFont().pointSize(), "italic": False}
         self.label_font = {"size": QFont().pointSize(), "italic": False}
+        self.legend_font = {"size": QFont().pointSize(), "italic": False}
         self.flow_alpha = FLOW_ALPHA
 
     def _font(self, spec) -> QFont:
@@ -211,12 +315,15 @@ class FlowScene(GraphicsScene):
         self.clear()
         self.boxes.clear()
         self.flows.clear()
+        self._flow_tooltips.clear()
+        self._legend_items = []
+        self._plot_rect = QRectF()
         if not labels:
             self.reset_orders()
             return
 
         ks = sorted(labels)
-        n = len(labels[ks[0]])
+        n = self._n_instances = len(labels[ks[0]])
         transitions = kmf.transitions(labels)
         if self._orders_for != (ks, min_flow):
             self.orders = kmf.order_clusters(ks, transitions, min_flow, self.orders)
@@ -256,7 +363,8 @@ class FlowScene(GraphicsScene):
                 counts, height, self.BOX_GAP, max(6, 90 // k))
             y = top
             for c in self.orders[k]:
-                box = ClusterBoxItem((k, c), QRectF(x, y, self.BOX_WIDTH, heights[c]))
+                box = ClusterBoxItem(
+                    (k, c), QRectF(x, y, self.BOX_WIDTH, heights[c]), counts[c])
                 self.addItem(box)
                 self.boxes[(k, c)] = box
                 y += heights[c] + self.BOX_GAP
@@ -277,15 +385,94 @@ class FlowScene(GraphicsScene):
             path.cubicTo(xm, y1, xm, y2, x2, y2)
             flow = FlowPathItem(key, path, max(1, size / n * self.MAX_FLOW_WIDTH),
                                 self.flow_alpha)
-            flow.setToolTip(f"K={k} Cluster {i} → K={k1} Cluster {j} | "
-                            f"N={size} instances")
+            self._flow_tooltips[key] = \
+                f"K={k} Cluster {i} → K={k1} Cluster {j} | N={size} instances"
+            flow.setToolTip(self._flow_tooltips[key])
             self.addItem(flow)
             self.flows[key] = flow
 
-        self.setSceneRect(
+        self._plot_bottom = max(box.rect().bottom() for box in self.boxes.values())
+        self._plot_rect = QRectF(
             0, 0,
             2 * self.LEFT_MARGIN + (len(ks) - 1) * spacing + self.BOX_WIDTH,
             max(250, top + height))
+        self.setSceneRect(self._plot_rect)
+
+    def set_legend(self, legends: List[Legend]):
+        """Show `legends` in rows below the columns; empty list removes them."""
+        for item in self._legend_items:
+            self.removeItem(item)
+        self._legend_items = []
+        rect = QRectF(self._plot_rect)
+        if legends and self.boxes:
+            x = self.LEFT_MARGIN
+            y = self._plot_bottom + self.LEGEND_SPACING
+            width = max(self.LEGEND_MIN_WIDTH, rect.width() - 2 * x)
+            for legend in legends:
+                if isinstance(legend, ContinuousLegend):
+                    y = self._continuous_legend(legend, x, y)
+                else:
+                    y = self._discrete_legend(legend, x, y, width)
+            rect.setBottom(max(rect.bottom(), y + 5))
+            rect.setRight(max(rect.right(), max(
+                item.sceneBoundingRect().right() for item in self._legend_items)
+                + self.LEFT_MARGIN))
+        self.setSceneRect(rect)
+
+    def _legend_text(self, text: str, x: float, y: float) -> QGraphicsTextItem:
+        item = self._add_text(text, self._font(self.legend_font), x, y)
+        self._legend_items.append(item)
+        return item
+
+    def _legend_rect(self, rect: QRectF, brush: QBrush,
+                     hatched: bool = False) -> QGraphicsRectItem:
+        item = (HatchedRectItem if hatched else QGraphicsRectItem)(rect)
+        item.setBrush(brush)
+        item.setPen(BOX_PEN)
+        self.addItem(item)
+        self._legend_items.append(item)
+        return item
+
+    def _continuous_legend(self, legend: ContinuousLegend,
+                           x: float, y: float) -> float:
+        """Title, min value, gradient bar, max value in a row; return bottom"""
+        title = self._legend_text(legend.title, x, y)
+        x += title.boundingRect().width() + 6
+        low = self._legend_text(f"{legend.vmin:.2f}", x, y)
+        x += low.boundingRect().width()
+        row_height = low.boundingRect().height()
+        bar_width, bar_height = self.LEGEND_BAR_WIDTH, self.LEGEND_BAR_HEIGHT
+        gradient = QLinearGradient(x, 0, x + bar_width, 0)
+        for t, rgb in zip(np.linspace(0, 1, len(legend.colors)), legend.colors):
+            gradient.setColorAt(t, QColor(*map(int, rgb[:3])))
+        self._legend_rect(
+            QRectF(x, y + (row_height - bar_height) / 2, bar_width, bar_height),
+            QBrush(gradient))
+        self._legend_text(f"{legend.vmax:.2f}", x + bar_width, y)
+        return y + row_height
+
+    def _discrete_legend(self, legend: DiscreteLegend,
+                         x: float, y: float, width: float) -> float:
+        """Title followed by swatches with labels, wrapped into rows that fit
+        `width`; return bottom"""
+        title = self._legend_text(legend.title, x, y)
+        row_height = title.boundingRect().height()
+        indent = x + title.boundingRect().width() + 6
+        right = x + width
+        swatch = self.LEGEND_SWATCH
+        cx = indent
+        for i, (name, color) in enumerate(legend.items):
+            label = self._legend_text(name, 0, 0)
+            item_width = swatch + label.boundingRect().width()
+            if cx > indent and cx + item_width > right:
+                cx = indent
+                y += row_height
+            self._legend_rect(
+                QRectF(cx, y + (row_height - swatch) / 2, swatch, swatch),
+                QBrush(color), i < len(legend.hatched) and legend.hatched[i])
+            label.setPos(cx + swatch, y)
+            cx += item_width + 8
+        return y + row_height
 
     def _attachment_points(
         self, flows: Dict[Key, int]
@@ -322,6 +509,25 @@ class FlowScene(GraphicsScene):
         for key, box in self.boxes.items():
             box.set_fill_color(colors[key])
             box.setToolTip(tooltips[key])
+
+    def set_subset(self, counts: Optional[Dict[Key, int]]):
+        """
+        Show numbers of subset instances in boxes and flows: as the filled
+        part of each box and as a strand within each flow; None removes them.
+        """
+        for key, box in self.boxes.items():
+            box.set_subset_fraction(
+                None if counts is None or not box.size
+                else counts.get(key, 0) / box.size)
+        for key, flow in self.flows.items():
+            count = 0 if counts is None else counts.get(key, 0)
+            flow.set_subset_width(
+                max(1, count / self._n_instances * self.MAX_FLOW_WIDTH)
+                if count else 0)
+            tooltip = self._flow_tooltips[key]
+            if counts is not None:
+                tooltip += f" | Subset: {count}"
+            flow.setToolTip(tooltip)
 
     def set_selection(self, selection: Set[Key]):
         for items in (self.boxes, self.flows):
@@ -387,7 +593,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
     graph_name = "scene"
 
     class Inputs:
-        data = Input("Data", Table)
+        data = Input("Data", Table, default=True)
+        data_subset = Input("Data Subset", Table)
 
     class Outputs:
         selected_data = Output("Selected Data", Table, default=True)
@@ -400,6 +607,9 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
 
     class Warning(OWWidget.Warning):
         no_sparse_normalization = Msg("Sparse data cannot be normalized")
+        subset_not_subset = Msg(
+            "Subset data contains some instances that do not appear in input data")
+        subset_independent = Msg("No subset data instances appear in input data")
 
     k_min = Setting(2)
     k_max = Setting(8)
@@ -415,6 +625,7 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
     visual_settings = Setting({}, schema_only=True)
     order_color_by_relevance = Setting(False)
     show_silhouette = Setting(False)
+    show_legend = Setting(True)
 
     def __init__(self):
         OWWidget.__init__(self)
@@ -430,6 +641,9 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         self._pending_selection: Optional[Set[Key]] = \
             {tuple(key) for key in self.selection} or None
         self.color_feature: Optional[Variable] = None
+        self.subset_data: Optional[Table] = None
+        # Which instances of data are in subset; None if no (matching) subset
+        self.subset_mask: Optional[np.ndarray] = None
 
         box = gui.vBox(self.controlArea, "Number of clusters")
         gui.spin(box, self, "k_min", minv=2, maxv=19, label="From:",
@@ -462,6 +676,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
                     callback=self._on_visuals_changed)
         gui.checkBox(box, self, "show_silhouette", "Show silhouette scores",
                      callback=self._update_scene)
+        gui.checkBox(box, self, "show_legend", "Show legend",
+                     callback=self._update_colors)
         gui.rubber(self.controlArea)
 
         self.scene = FlowScene(self)
@@ -496,7 +712,29 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
                  and var.name == self.color_feature_name),
                 None)
         self._select_color_var()
+        self._update_subset_mask()
         self._start_clustering()
+
+    @Inputs.data_subset
+    def set_subset_data(self, subset: Optional[Table]):
+        self.subset_data = subset
+        self._update_subset_mask()
+        self._update_colors()
+
+    def _update_subset_mask(self):
+        self.Warning.subset_independent.clear()
+        self.Warning.subset_not_subset.clear()
+        self.subset_mask = None
+        if self.data is None or self.subset_data is None:
+            return
+        mask = np.isin(self.data.ids, self.subset_data.ids)
+        if not mask.any():
+            if len(self.subset_data):
+                self.Warning.subset_independent()
+            return
+        self.subset_mask = mask
+        if np.isin(self.subset_data.ids, self.data.ids, invert=True).any():
+            self.Warning.subset_not_subset()
 
     # Clustering
 
@@ -511,7 +749,7 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
     def _start_clustering(self):
         self.cancel()
         self.Error.clear()
-        self.Warning.clear()
+        self.Warning.no_sparse_normalization.clear()
         if self.data is None:
             self._set_labels({})
         elif not self.data.domain.attributes:
@@ -578,6 +816,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         if not self.labels:
             return
         var = self.color_feature
+        legend: Optional[Legend] = None
+        subset = self._subset_counts()
         tooltips = {
             (k, c): f"K={k} | Cluster {c} | N={count}"
             for k, lab in self.labels.items()
@@ -588,7 +828,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
             colors = {}
             scores = {k: self.cluster_silhouettes[k] for k in self.labels}
             # Common scale for all columns, as for features
-            normalized, _, _ = kmf.normalize_means(scores)
+            normalized, vmin, vmax = kmf.normalize_means(scores)
+            legend = self._continuous_legend("Silhouette", vmin, vmax)
             for k, norm in normalized.items():
                 rgb = COLOR_MAPS[self.color_map](norm)
                 scores = self.cluster_silhouettes[k]
@@ -601,7 +842,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         elif var.is_continuous:
             column = self.data.get_column(var).astype(float)
             means = kmf.cluster_means(column, self.labels)
-            normalized, _, _ = kmf.normalize_means(means)
+            normalized, vmin, vmax = kmf.normalize_means(means)
+            legend = self._continuous_legend(f"Mean {var.name}", vmin, vmax)
             colors = {}
             for k, norm in normalized.items():
                 rgb = COLOR_MAPS[self.color_map](norm)
@@ -614,6 +856,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
             dists = kmf.cluster_distributions(column, len(var.values), self.labels)
             palette = np.array([[c.red(), c.green(), c.blue()]
                                 for c in var.palette.qcolors_w_nan])
+            legend = DiscreteLegend(
+                var.name, list(zip(var.values, var.palette.qcolors)))
             colors = {}
             for k, dist in dists.items():
                 rgb = np.round(dist @ palette).astype(int)
@@ -624,22 +868,65 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
                     if top:
                         tooltips[(k, c)] += f"\nDistribution of {var.name}:" + "".join(
                             f"\n{round(p * 100)}% {name}" for p, name in top)
+        legends = [legend] if legend is not None else []
+        if subset is not None:
+            for key, box in self.scene.boxes.items():
+                if box.size:
+                    count = subset.get(key, 0)
+                    tooltips[key] += f"\nSubset: {count} of {box.size} " \
+                                     f"({round(100 * count / box.size)}%)"
+            legends.append(DiscreteLegend(
+                "Data subset", [("included", NO_COLOR), ("not included", NO_COLOR)],
+                (True, False)))
         self.scene.set_box_styles(colors, tooltips)
+        self.scene.set_subset(subset)
+        self.scene.set_legend(legends if self.show_legend else [])
+
+    def _subset_counts(self) -> Optional[Dict[Key, int]]:
+        """Numbers of subset instances in clusters and flows, or None"""
+        if self.subset_mask is None or not self.labels:
+            return None
+        mask = self.subset_mask
+        counts = {}
+        for k, lab in self.labels.items():
+            for c, count in enumerate(np.bincount(lab[mask], minlength=k)):
+                counts[(k, c)] = int(count)
+        transitions = kmf.transitions(
+            {k: lab[mask] for k, lab in self.labels.items()})
+        for (k, k1), t in transitions.items():
+            for i, j in zip(*np.nonzero(t)):
+                counts[(k, int(i), k1, int(j))] = int(t[i, j])
+        return counts
+
+    def _continuous_legend(self, title: str, vmin: float, vmax: float
+                           ) -> ContinuousLegend:
+        return ContinuousLegend(
+            title, vmin, vmax, COLOR_MAPS[self.color_map](np.linspace(0, 1, 21)))
 
     # Color variable list
 
     def _order_color_vars(self):
-        attrs = [a for a in self.data.domain.attributes if a.is_primitive()] \
-            if self.data is not None else []
-        if self.order_color_by_relevance and self.labels and attrs:
-            scores = kmf.feature_relevance(
-                self.data, attrs, self.labels[max(self.labels)])
-            attrs = [attrs[i] for i in np.argsort(-scores, kind="stable")]
-        special = [None]
-        if attrs:  # data can be clustered
-            special += [SILHOUETTE, LabelledSeparator()]
+        # Groups of variables as in other Orange widgets: class variables,
+        # features, metas; with ordering by relevance, each group is ordered
+        groups = []
+        if self.data is not None:
+            domain = self.data.domain
+            for part in (domain.class_vars, domain.attributes, domain.metas):
+                variables = [var for var in part if var.is_primitive()]
+                if self.order_color_by_relevance and self.labels and variables:
+                    scores = kmf.feature_relevance(
+                        self.data, variables, self.labels[max(self.labels)])
+                    variables = [variables[i]
+                                 for i in np.argsort(-scores, kind="stable")]
+                if variables:
+                    groups.append(variables)
+        items = [None]
+        if self.data is not None and self.data.domain.attributes:
+            items.append(SILHOUETTE)  # data can be clustered
+        for variables in groups:
+            items += [LabelledSeparator()] + variables
         with signal_blocking(self.color_list.selectionModel()):
-            self.color_vars[:] = special + attrs
+            self.color_vars[:] = items
         self._select_color_var()
 
     def _select_color_var(self):
@@ -706,7 +993,7 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
     # Visual settings
 
     FONTS_BOX, ANNOT_BOX, COLORS_BOX = "Fonts", "Annotations", "Colors"
-    TITLE_LABEL, LABELS_LABEL = "Title", "Column labels"
+    TITLE_LABEL, LABELS_LABEL, LEGEND_LABEL = "Title", "Column labels", "Legend"
     COLOR_MAP_LABEL, FLOWS_LABEL = "Color map", "Flow opacity"
 
     def _initial_visual_settings(self):
@@ -721,6 +1008,7 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
                         (available_font_families(), default_font_family())},
                 self.TITLE_LABEL: font(),
                 self.LABELS_LABEL: font(),
+                self.LEGEND_LABEL: font(),
             },
             self.ANNOT_BOX: {
                 self.TITLE_LABEL: {self.TITLE_LABEL: ("", "")},
@@ -740,8 +1028,9 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
             if label == Updater.FONT_FAMILY_LABEL:
                 scene.font_family = value
             else:
-                font = scene.title_font if label == self.TITLE_LABEL \
-                    else scene.label_font
+                font = {self.TITLE_LABEL: scene.title_font,
+                        self.LEGEND_LABEL: scene.legend_font}.get(
+                            label, scene.label_font)
                 font["size" if param == Updater.SIZE_LABEL else "italic"] = value
         elif box == self.ANNOT_BOX:
             scene.title = value
@@ -759,6 +1048,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
             ("K range", f"{self.k_min} – {self.k_max}"),
             ("Min flow size", str(self.min_flow_size)),
             ("Color", self.color_feature.name if self.color_feature else "–"),
+            ("Data subset", f"{int(self.subset_mask.sum())} instances"
+             if self.subset_mask is not None else "–"),
         ))
         if self.labels:
             self.report_plot()
