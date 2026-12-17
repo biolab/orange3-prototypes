@@ -4,7 +4,9 @@ of cluster boxes connected by flows of instances that move between clusters.
 
 Computation is in orangecontrib.prototypes.kmeansflow.
 """
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Union
+import copy
+import zlib
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 import numpy as np
 import scipy.sparse as sp
@@ -27,10 +29,14 @@ from orangewidget.utils.visual_settings_dlg import (
     KeyType, ValueType, VisualSettingsDialog,
 )
 
-from Orange.data import ContinuousVariable, Table, Variable
+from Orange.data import ContinuousVariable, DiscreteVariable, Table, Variable
 from Orange.widgets import gui
-from Orange.widgets.settings import Setting
-from Orange.widgets.utils.colorpalettes import ContinuousPalettes
+from Orange.widgets.settings import (
+    Context, ContextSetting, PerfectDomainContextHandler, Setting,
+)
+from Orange.widgets.utils.colorpalettes import (
+    ContinuousPalettes, DiscretePalettes, Glasbey,
+)
 from Orange.widgets.utils.annotated_data import (
     ANNOTATED_DATA_SIGNAL_NAME, create_annotated_table,
 )
@@ -59,6 +65,10 @@ COLOR_MAPS = {
        for palette in ContinuousPalettes.values()}
 }
 DEFAULT_COLOR_MAP = "Blue-Yellow-Red"
+# Palettes for categorical features; by default, use colors of the variable
+PALETTE_FROM_DATA = "From data"
+PALETTES = {palette.friendly_name: palette
+            for palette in DiscretePalettes.values()}
 NO_COLOR = QColor(200, 200, 200)
 FLOW_COLOR = QColor(150, 150, 150)
 
@@ -583,6 +593,77 @@ def run_clustering(
     return (preprocessed, labels, *kmf.silhouettes(preprocessed, new))
 
 
+def features_checksum(data: Table) -> int:
+    """Checksum of features, that is, of everything that affects clustering"""
+    x = data.X
+    if sp.issparse(x):
+        x = x.tocsr()
+        arrays = (x.data, x.indices, x.indptr)
+    else:
+        arrays = (x, )
+    checksum = zlib.adler32(repr(x.shape).encode())
+    for array in arrays:
+        checksum = zlib.adler32(np.ascontiguousarray(array), checksum)
+    return checksum
+
+
+class FlowContextHandler(PerfectDomainContextHandler):
+    """
+    Context handler for widgets in which all settings depend on data.
+
+    Contexts match only if domains are the same. `DomainContextHandler` would
+    also reuse contexts of other domains, in particular those that don't
+    refer to any variables, instead of using defaults for unseen data.
+
+    Contexts are saved as dictionaries, not as (pickled) instances of
+    `Context`, so that workflows can be saved as plain literals.
+    """
+    DOMAIN_PARTS = ("attributes", "class_vars", "metas")
+
+    def initialize(self, instance, data=None):
+        if isinstance(data, dict) and "context_settings" in data:
+            data = {**data,
+                    "context_settings": [
+                        self._context_from_dict(context)
+                        if isinstance(context, dict) else context
+                        for context in data["context_settings"]]}
+        super().initialize(instance, data)
+
+    def pack_data(self, widget):
+        data = super().pack_data(widget)
+        data["context_settings"] = [
+            self._context_to_dict(context) for context in data["context_settings"]]
+        return data
+
+    @classmethod
+    def _context_to_dict(cls, context: Context) -> Dict[str, Any]:
+        # When saving literals, canvas considers any container that appears
+        # more than once as recursive, so containers must not be shared. An
+        # empty tuple is always the same object, hence lists for domain parts.
+        def unshared(obj):
+            if isinstance(obj, dict):
+                return {unshared(key): unshared(val) for key, val in obj.items()}
+            if isinstance(obj, (list, tuple)):
+                return type(obj)([unshared(val) for val in obj])
+            return obj
+
+        return {name: unshared(list(value) if name in cls.DOMAIN_PARTS else value)
+                for name, value in vars(context).items()}
+
+    @classmethod
+    def _context_from_dict(cls, data: Dict[str, Any]) -> Context:
+        return Context(**{
+            name: tuple(value) if name in cls.DOMAIN_PARTS else copy.deepcopy(value)
+            for name, value in data.items()})
+
+    def reset_context_settings(self, widget):
+        """Set context settings to their defaults. Call when no context is open"""
+        for setting, _, instance in \
+                self.provider.traverse_settings(instance=widget):
+            if isinstance(setting, ContextSetting):
+                setattr(instance, setting.name, copy.deepcopy(setting.default))
+
+
 class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
     name = "k-Means Flow"
     description = "Visualize k-means clustering across multiple k values " \
@@ -611,21 +692,32 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
             "Subset data contains some instances that do not appear in input data")
         subset_independent = Msg("No subset data instances appear in input data")
 
-    k_min = Setting(2)
-    k_max = Setting(8)
-    min_flow_size = Setting(10)
-    bar_height_percent = Setting(100)
-    spacing_percent = Setting(100)
-    # Stored by name (not as Variable) so that workflows can be saved as
-    # plain literals; restored for any data with an attribute of this name
-    color_feature_name: str = Setting("", schema_only=True)
-    color_by_silhouette: bool = Setting(False, schema_only=True)
+    settingsHandler = FlowContextHandler()
+    settings_version = 2
+
+    # All settings depend on data: for data with a known domain, the widget
+    # restores the settings last used with it, otherwise it uses defaults
+    k_min = ContextSetting(2)
+    k_max = ContextSetting(8)
+    min_flow_size = ContextSetting(10)
+    bar_height_percent = ContextSetting(100)
+    spacing_percent = ContextSetting(100)
+    # Stored by name because SILHOUETTE is not a variable from the domain
+    color_feature_name: str = ContextSetting("")
+    color_by_silhouette: bool = ContextSetting(False)
+    order_color_by_relevance = ContextSetting(False)
+    show_silhouette = ContextSetting(False)
+    show_legend = ContextSetting(True)
+    visual_settings = ContextSetting({}, schema_only=True)
     # Selected boxes and flows (see Key), saved with the workflow
-    selection: List[Tuple[int, ...]] = Setting([], schema_only=True)
-    visual_settings = Setting({}, schema_only=True)
-    order_color_by_relevance = Setting(False)
-    show_silhouette = Setting(False)
-    show_legend = Setting(True)
+    selection: List[Tuple[int, ...]] = ContextSetting([], schema_only=True)
+    # Indices of clusters are meaningful only for the same data, not for any
+    # data with the same domain
+    selection_checksum: Optional[int] = ContextSetting(None, schema_only=True)
+
+    # Settings from workflows saved before settings depended on data; they are
+    # used for the first data the widget receives
+    legacy_settings: Dict[str, Any] = Setting({}, schema_only=True)
 
     def __init__(self):
         OWWidget.__init__(self)
@@ -637,9 +729,8 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         self.silhouettes: Dict[int, float] = {}  # scores of all clusterings
         self.cluster_silhouettes: Dict[int, np.ndarray] = {}  # ... and clusters
         self.selected: Set[Key] = set()
-        # Selection from saved workflow, applied when first clustering is done
-        self._pending_selection: Optional[Set[Key]] = \
-            {tuple(key) for key in self.selection} or None
+        # Restored selection, applied when clustering is done
+        self._pending_selection: Optional[Set[Key]] = None
         self.color_feature: Optional[Variable] = None
         self.subset_data: Optional[Table] = None
         # Which instances of data are in subset; None if no (matching) subset
@@ -689,11 +780,19 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         self.mainArea.layout().addWidget(self.view)
 
         self.color_map = DEFAULT_COLOR_MAP
-        VisualSettingsDialog(self, self._initial_visual_settings())
+        self.palette = PALETTE_FROM_DATA
+        initial = self._initial_visual_settings()
+        self._visual_defaults: Dict[KeyType, ValueType] = {
+            (box, label, param): default
+            for box, labels in initial.items()
+            for label, params in labels.items()
+            for param, (_, default) in params.items()}
+        self._visual_settings_dlg = VisualSettingsDialog(self, initial)
 
     @Inputs.data
     def set_data(self, data: Optional[Table]):
         self.cancel()
+        self.closeContext()
         self.data = data
         self.preprocessed = None
         self.clusterings = {}
@@ -701,6 +800,7 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         self.cluster_silhouettes = {}
         self.labels = {}
         self._set_selected(set())
+        self._restore_settings()
         self.scene.reset_orders()
         self._order_color_vars()
         if self.color_by_silhouette and SILHOUETTE in self.color_vars:
@@ -714,6 +814,25 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         self._select_color_var()
         self._update_subset_mask()
         self._start_clustering()
+
+    def _restore_settings(self):
+        """Use settings last used with such data, or defaults for new data"""
+        self.settingsHandler.reset_context_settings(self)
+        self._pending_selection = None
+        if self.data is not None:
+            checksum = features_checksum(self.data)
+            self.openContext(self.data)
+            if self.legacy_settings:
+                for name, value in self.legacy_settings.items():
+                    setattr(self, name, value)
+                self.selection_checksum = checksum
+                self.legacy_settings = {}
+            if self.selection_checksum != checksum:
+                self.selection = []
+                self.selection_checksum = checksum
+            self._pending_selection = \
+                {tuple(key) for key in self.selection} or None
+        self._restore_visual_settings()
 
     @Inputs.data_subset
     def set_subset_data(self, subset: Optional[Table]):
@@ -854,10 +973,9 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         else:
             column = self.data.get_column(var).astype(float)
             dists = kmf.cluster_distributions(column, len(var.values), self.labels)
-            palette = np.array([[c.red(), c.green(), c.blue()]
-                                for c in var.palette.qcolors_w_nan])
-            legend = DiscreteLegend(
-                var.name, list(zip(var.values, var.palette.qcolors)))
+            qcolors = self._value_colors(var)
+            palette = np.array([[c.red(), c.green(), c.blue()] for c in qcolors])
+            legend = DiscreteLegend(var.name, list(zip(var.values, qcolors)))
             colors = {}
             for k, dist in dists.items():
                 rgb = np.round(dist @ palette).astype(int)
@@ -881,6 +999,17 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         self.scene.set_box_styles(colors, tooltips)
         self.scene.set_subset(subset)
         self.scene.set_legend(legends if self.show_legend else [])
+
+    def _value_colors(self, var: DiscreteVariable) -> List[QColor]:
+        """Colors of values of `var`, followed by the color of missing values"""
+        colors = list(var.palette.qcolors_w_nan)
+        if self.palette != PALETTE_FROM_DATA:
+            rgb = PALETTES[self.palette].palette
+            n_values = len(var.values)
+            if n_values > len(rgb):
+                rgb = np.resize(np.vstack((rgb, Glasbey.palette)), (n_values, 3))
+            colors[:-1] = [QColor(*map(int, color)) for color in rgb[:n_values]]
+        return colors
 
     def _subset_counts(self) -> Optional[Dict[Key, int]]:
         """Numbers of subset instances in clusters and flows, or None"""
@@ -994,7 +1123,12 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
 
     FONTS_BOX, ANNOT_BOX, COLORS_BOX = "Fonts", "Annotations", "Colors"
     TITLE_LABEL, LABELS_LABEL, LEGEND_LABEL = "Title", "Column labels", "Legend"
-    COLOR_MAP_LABEL, FLOWS_LABEL = "Color map", "Flow opacity"
+    COLOR_MAP_LABEL, PALETTE_LABEL, FLOWS_LABEL = \
+        "Numeric color map", "Categorical palette", "Flow opacity"
+    # Keys that were renamed, but may still appear in saved workflows
+    RENAMED_VISUAL_SETTINGS = {
+        (COLORS_BOX, "Color map", "Color map"):
+            (COLORS_BOX, COLOR_MAP_LABEL, COLOR_MAP_LABEL)}
 
     def _initial_visual_settings(self):
         def font():
@@ -1016,12 +1150,38 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
             self.COLORS_BOX: {
                 self.COLOR_MAP_LABEL: {
                     self.COLOR_MAP_LABEL: (list(COLOR_MAPS), DEFAULT_COLOR_MAP)},
+                self.PALETTE_LABEL: {
+                    self.PALETTE_LABEL:
+                        ([PALETTE_FROM_DATA, *PALETTES], PALETTE_FROM_DATA)},
                 self.FLOWS_LABEL: {
                     Updater.ALPHA_LABEL: (range(0, 256, 5), FLOW_ALPHA)},
             },
         }
 
     def set_visual_settings(self, key: KeyType, value: ValueType):
+        self._apply_visual_setting(key, value)
+        # pylint: disable=unsupported-assignment-operation
+        self.visual_settings[key] = value
+        self._update_scene()
+
+    def _restore_visual_settings(self):
+        """Apply `visual_settings`, and defaults for those not included, to the
+        scene and to the dialog"""
+        # changes in the dialog call set_visual_settings, which would also
+        # store the defaults
+        stored = {self.RENAMED_VISUAL_SETTINGS.get(key, key): value
+                  for key, value in self.visual_settings.items()}
+        for key, default in self._visual_defaults.items():
+            value = stored.get(key, default)
+            try:
+                self._visual_settings_dlg.apply_settings([(key, value)])
+            except ValueError:  # e.g. a font that is not available here
+                value = default
+                self._visual_settings_dlg.apply_settings([(key, value)])
+            self._apply_visual_setting(key, value)
+        self.visual_settings = stored
+
+    def _apply_visual_setting(self, key: KeyType, value: ValueType):
         box, label, param = key
         scene = self.scene
         if box == self.FONTS_BOX:
@@ -1037,11 +1197,27 @@ class OWKMeansFlow(OWWidget, ConcurrentWidgetMixin):
         elif label == self.COLOR_MAP_LABEL:
             if value in COLOR_MAPS:
                 self.color_map = value
+        elif label == self.PALETTE_LABEL:
+            if value == PALETTE_FROM_DATA or value in PALETTES:
+                self.palette = value
         elif label == self.FLOWS_LABEL:
             scene.flow_alpha = value
-        # pylint: disable=unsupported-assignment-operation
-        self.visual_settings[key] = value
-        self._update_scene()
+
+    @classmethod
+    def migrate_settings(cls, settings: Dict[str, Any], version: Optional[int]):
+        if not version or version < 2:
+            # These became context settings, but the data is not known yet
+            legacy = {
+                name: settings.pop(name)
+                for name in (
+                    "k_min", "k_max", "min_flow_size", "bar_height_percent",
+                    "spacing_percent", "color_feature_name",
+                    "color_by_silhouette", "order_color_by_relevance",
+                    "show_silhouette", "show_legend", "visual_settings",
+                    "selection")
+                if name in settings}
+            if legacy:
+                settings["legacy_settings"] = legacy
 
     def send_report(self):
         self.report_items((

@@ -1,4 +1,6 @@
 # pylint: disable=missing-docstring, protected-access
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -8,11 +10,13 @@ from AnyQt.QtCore import QRectF, Qt
 from AnyQt.QtGui import QColor
 
 from Orange.data import ContinuousVariable, DiscreteVariable, Domain, Table
+from Orange.widgets.settings import ContextSetting
 from Orange.widgets.tests.base import WidgetTest
 
 from orangecontrib.prototypes import kmeansflow as kmf
 from orangecontrib.prototypes.widgets.owkmeansflow import (
-    ClusterBoxItem, FlowPathItem, NO_COLOR, OWKMeansFlow, SILHOUETTE,
+    ClusterBoxItem, DEFAULT_COLOR_MAP, FlowPathItem, NO_COLOR, OWKMeansFlow,
+    PALETTE_FROM_DATA, PALETTES, SILHOUETTE, features_checksum,
 )
 from Orange.data import Variable
 
@@ -277,6 +281,12 @@ class TestOWKMeansFlow(WidgetTest):
         w.color_list.setCurrentIndex(
             w.color_list.model().mapFromSource(w.color_vars.index(row)))
 
+    @staticmethod
+    def saved_value(settings, name):
+        """Value of context setting for the last data"""
+        value = settings["context_settings"][0]["values"][name]
+        return value[0] if isinstance(value, tuple) else value
+
     def color_var_names(self):
         return [v.name for v in self.widget.color_vars
                 if isinstance(v, Variable) and v is not SILHOUETTE]
@@ -347,8 +357,9 @@ class TestOWKMeansFlow(WidgetTest):
 
     def test_invalid_k_range(self):
         w = self.widget
-        w.k_min, w.k_max = 5, 3
         self.send_and_wait(self.iris)
+        w.k_min, w.k_max = 5, 3
+        w._start_clustering()
         self.assertTrue(w.Error.invalid_k_range.is_shown())
         self.set_k(k_max=6)
         self.assertFalse(w.Error.invalid_k_range.is_shown())
@@ -380,8 +391,9 @@ class TestOWKMeansFlow(WidgetTest):
         self.send_and_wait(Table("housing"))
         self.set_k(k_max=7)
         self.send_and_wait(self.iris)
-        self.set_k(k_max=8)
+        self.set_k(k_max=9)
         ks = sorted(w.labels)
+        self.assertEqual(ks, list(range(2, 10)))
         expected = kmf.order_clusters(
             ks, kmf.transitions(w.labels), w.min_flow_size,
             kmf.order_clusters(ks[:-1], kmf.transitions(w.labels), w.min_flow_size))
@@ -509,7 +521,7 @@ class TestOWKMeansFlow(WidgetTest):
 
         # selection is saved as literals
         settings = w.settingsHandler.pack_data(w)
-        self.assertIn(flow, settings["selection"])
+        self.assertIn(flow, self.saved_value(settings, "selection"))
 
         # flows that are no longer shown are deselected
         w.controls.min_flow_size.setValue(1)
@@ -606,7 +618,7 @@ class TestOWKMeansFlow(WidgetTest):
         w.scene.item_clicked.emit((6, 2), Qt.ShiftModifier)
         expected = self.get_output(w.Outputs.selected_data)
         settings = w.settingsHandler.pack_data(w)
-        self.assertEqual(settings["selection"], [(3, 0), (6, 2)])
+        self.assertEqual(self.saved_value(settings, "selection"), [(3, 0), (6, 2)])
 
         w2 = self.create_widget(OWKMeansFlow, stored_settings=settings)
         self.send_signal(w2.Inputs.data, None, widget=w2)  # not yet connected
@@ -617,7 +629,7 @@ class TestOWKMeansFlow(WidgetTest):
         out = self.get_output(w2.Outputs.selected_data, widget=w2)
         np.testing.assert_equal(out.ids, expected.ids)
 
-        # selection applies only to the first data
+        # selection applies only to this data
         self.send_and_wait(Table("housing"))
         self.send_signal(w2.Inputs.data, Table("housing"), widget=w2)
         self.wait_until_finished(w2)
@@ -670,6 +682,62 @@ class TestOWKMeansFlow(WidgetTest):
         box = w.scene.boxes[(2, 0)]
         self.assertTrue(box.brush().color().isValid())
         self.assertIn("Distribution of gender", box.toolTip())
+
+    def test_categorical_palette(self):
+        w = self.widget
+        self.send_and_wait(self.iris)
+        combo = self.visual_control(self.PALETTE)
+
+        def colors():
+            return [w.scene.boxes[(3, c)].brush().color().getRgb()[:3]
+                    for c in range(3)]
+
+        def expected(rgb):
+            dist = [np.bincount(self.iris.Y[w.labels[3] == c].astype(int),
+                                minlength=3) / np.sum(w.labels[3] == c)
+                    for c in range(3)]
+            return [tuple(np.round(d @ rgb).astype(int)) for d in dist]
+
+        def legend_items():
+            return w.scene.set_legend.call_args[0][0][0].items
+
+        # no effect on numeric variables
+        self.select_color_var(self.iris.domain["petal length"])
+        before = colors()
+        combo.setCurrentText("Dark")
+        self.assertEqual(colors(), before)
+
+        var = self.iris.domain.class_var
+        self.select_color_var(var)
+        with patch.object(w.scene, "set_legend", wraps=w.scene.set_legend):
+            for name in ("Dark", "Glasbey", PALETTE_FROM_DATA):
+                combo.setCurrentText(name)
+                w._update_colors()
+                rgb = var.colors if name == PALETTE_FROM_DATA \
+                    else PALETTES[name].palette[:3]
+                self.assertEqual(colors(), expected(rgb))
+                self.assertEqual(
+                    [(value, color.getRgb()[:3]) for value, color in legend_items()],
+                    list(zip(var.values, map(tuple, rgb))))
+
+        # by default, use colors of the variable, e.g. from widget Color
+        new_var = var.copy()
+        new_var.colors = np.array([[0, 0, 0], [90, 90, 90], [255, 255, 255]])
+        self.send_and_wait(self.iris.transform(
+            Domain(self.iris.domain.attributes, new_var)))
+        self.assertEqual(colors(), expected(new_var.colors))
+
+    def test_categorical_palette_many_values(self):
+        w = self.widget
+        for n_values in (0, 8, 9, 300):
+            var = DiscreteVariable("x", values=[str(i) for i in range(n_values)])
+            for w.palette in (PALETTE_FROM_DATA, *PALETTES):
+                colors = w._value_colors(var)
+                self.assertEqual(len(colors), n_values + 1)
+                self.assertTrue(all(color.isValid() for color in colors))
+                if w.palette != PALETTE_FROM_DATA and n_values < 256:
+                    self.assertEqual(
+                        len({color.rgb() for color in colors[:-1]}), n_values)
 
     def test_color_feature_is_remembered(self):
         w = self.widget
@@ -781,8 +849,6 @@ class TestOWKMeansFlow(WidgetTest):
         self.assertEqual(flow.pen().widthF(), width)
 
     def test_save_image(self):
-        import os
-        import tempfile
         from orangewidget.io import PngFormat, SvgFormat
         w = self.widget
         self.assertEqual(w.graph_name, "scene")
@@ -834,7 +900,7 @@ class TestOWKMeansFlow(WidgetTest):
         box = scene.boxes[(2, 0)]
         before = box.brush().color().rgb()
         w.set_visual_settings(
-            self.visual_key("Colors", "Color map", "Color map"), "Viridis")
+            self.visual_key(*self.COLOR_MAP), "Viridis")
         self.assertNotEqual(scene.boxes[(2, 0)].brush().color().rgb(), before)
 
         # flow opacity
@@ -1041,7 +1107,8 @@ class TestOWKMeansFlow(WidgetTest):
         self.assertEqual(sorted(w.silhouettes), list(range(2, 11)))
         self.assertIn(f"{w.silhouettes[10]:.2f}", texts())
         self.send_and_wait(Table("housing"))
-        self.assertEqual(sorted(w.silhouettes), list(range(2, 11)))
+        self.assertEqual(sorted(w.silhouettes), list(range(2, 9)))
+        w.controls.show_silhouette.setChecked(True)
         self.assertIn(f"{w.silhouettes[2]:.2f}", texts())
 
     def test_color_by_silhouette(self):
@@ -1069,14 +1136,22 @@ class TestOWKMeansFlow(WidgetTest):
                          ContinuousVariable("x")])
         data = Table.from_numpy(domain, np.random.RandomState(0).random((50, 2)))
         self.send_and_wait(data)
+        self.assertIsNone(w.color_feature)
+        self.select_color_var(SILHOUETTE)
         self.assertIs(w.color_feature, SILHOUETTE)
         self.select_color_var(data.domain["Silhouette"])
         self.assertIsNot(w.color_feature, SILHOUETTE)
         self.assertFalse(w.color_by_silhouette)
         self.assertEqual(w.color_feature_name, "Silhouette")
 
+        # ... also when restored
+        self.send_and_wait(self.iris)
+        self.assertIs(w.color_feature, SILHOUETTE)
+        self.send_and_wait(data)
+        self.assertEqual(w.color_feature, data.domain["Silhouette"])
+        self.assertIsNot(w.color_feature, SILHOUETTE)
+
         # remembered in saved settings
-        self.select_color_var(SILHOUETTE)
         settings = w.settingsHandler.pack_data(w)
         from orangecanvas.scheme.readwrite import literal_dumps
         literal_dumps(settings)
@@ -1093,6 +1168,326 @@ class TestOWKMeansFlow(WidgetTest):
         self.send_and_wait(Table(domain, np.empty((20, 0)), np.zeros(20)))
         self.assertNotIn(SILHOUETTE, w.color_vars)
         self.assertIsNone(w.color_feature)
+
+    # Settings that depend on data
+
+    DEFAULTS = {
+        "k_min": 2, "k_max": 8, "min_flow_size": 10,
+        "bar_height_percent": 100, "spacing_percent": 100,
+        "order_color_by_relevance": False, "show_silhouette": False,
+        "show_legend": True, "color_feature_name": "",
+        "color_by_silhouette": False, "visual_settings": {}, "selection": []}
+    TITLE = ("Annotations", "Title", "Title")
+    COLOR_MAP = ("Colors", "Numeric color map", "Numeric color map")
+    PALETTE = ("Colors", "Categorical palette", "Categorical palette")
+
+    def visual_control(self, key, widget=None):
+        dlg = (widget or self.widget)._visual_settings_dlg
+        return dlg._SettingsDialog__controls[key][0]
+
+    def change_settings(self):
+        """Change all settings with controls; return their values"""
+        w = self.widget
+        self.set_k(11, 13)
+        for name, value in (("min_flow_size", 3), ("bar_height_percent", 150),
+                            ("spacing_percent", 80)):
+            getattr(w.controls, name).setValue(value)
+        for name in ("order_color_by_relevance", "show_silhouette", "show_legend"):
+            getattr(w.controls, name).click()
+        self.select_color_var(w.data.domain.attributes[1])
+        self.visual_control(self.TITLE).setText("Foo")
+        self.visual_control(self.COLOR_MAP).setCurrentText("Viridis")
+        self.visual_control(self.PALETTE).setCurrentText("Dark")
+        w.scene.item_clicked.emit((12, 3), Qt.NoModifier)
+        w.scene.item_clicked.emit((11, 1), Qt.ShiftModifier)
+        return {
+            "k_min": 11, "k_max": 13, "min_flow_size": 3,
+            "bar_height_percent": 150, "spacing_percent": 80,
+            "order_color_by_relevance": True, "show_silhouette": True,
+            "show_legend": False,
+            "color_feature_name": w.data.domain.attributes[1].name,
+            "color_by_silhouette": False,
+            "visual_settings": {self.TITLE: "Foo", self.COLOR_MAP: "Viridis",
+                                self.PALETTE: "Dark"},
+            "selection": [(11, 1), (12, 3)]}
+
+    def assert_settings(self, expected, widget=None):
+        """Check the values of settings, the controls and the diagram"""
+        w = widget or self.widget
+        self.assertEqual({name: getattr(w, name) for name in expected}, expected)
+        for name in ("k_min", "k_max", "min_flow_size",
+                     "bar_height_percent", "spacing_percent"):
+            self.assertEqual(getattr(w.controls, name).value(), expected[name])
+        for name in ("order_color_by_relevance", "show_silhouette", "show_legend"):
+            self.assertEqual(
+                getattr(w.controls, name).isChecked(), expected[name])
+        visual = expected["visual_settings"]
+        title = visual.get(self.TITLE, "")
+        color_map = visual.get(self.COLOR_MAP, DEFAULT_COLOR_MAP)
+        self.assertEqual(w.scene.title, title)
+        self.assertEqual(self.visual_control(self.TITLE, w).text(), title)
+        self.assertEqual(w.color_map, color_map)
+        self.assertEqual(
+            self.visual_control(self.COLOR_MAP, w).currentText(), color_map)
+        palette = visual.get(self.PALETTE, PALETTE_FROM_DATA)
+        self.assertEqual(w.palette, palette)
+        self.assertEqual(
+            self.visual_control(self.PALETTE, w).currentText(), palette)
+        if w.data is None:
+            return
+
+        self.assertEqual(
+            sorted(w.labels), list(range(expected["k_min"], expected["k_max"] + 1)))
+        self.assertEqual(w.selected, set(expected["selection"]))
+        name = expected["color_feature_name"]
+        if name:
+            self.assertEqual(w.color_feature, w.data.domain[name])
+            selected = w.color_list.selectionModel().selectedRows()
+            self.assertEqual([row.data(Qt.DisplayRole) for row in selected], [name])
+        else:
+            self.assertIs(w.color_feature,
+                          SILHOUETTE if expected["color_by_silhouette"] else None)
+        mask = np.zeros(len(w.data), dtype=bool)
+        for k, c in expected["selection"]:
+            mask |= w.labels[k] == c
+        out = self.get_output(w.Outputs.selected_data, widget=w)
+        if mask.any():
+            np.testing.assert_equal(out.ids, w.data.ids[mask])
+        else:
+            self.assertIsNone(out)
+
+    def test_all_settings_are_context_settings(self):
+        settings = OWKMeansFlow.settingsHandler.provider.settings
+        context = {name: setting.default for name, setting in settings.items()
+                   if isinstance(setting, ContextSetting)}
+        self.assertIsNone(context.pop("selection_checksum"))
+        self.assertEqual(context, self.DEFAULTS)
+        own = {name for name in settings if name in vars(OWKMeansFlow)}
+        self.assertEqual(
+            own, set(context) | {"selection_checksum", "legacy_settings"})
+
+    def test_settings_depend_on_data(self):
+        w = self.widget
+        housing = Table("housing")
+        self.send_and_wait(self.iris)
+        self.assert_settings(self.DEFAULTS)
+        iris_settings = self.change_settings()
+        self.assertEqual(set(iris_settings), set(self.DEFAULTS))
+        self.assert_settings(iris_settings)
+
+        # unseen data: defaults
+        self.send_and_wait(housing)
+        self.assert_settings(self.DEFAULTS)
+        self.set_k(3, 5)
+        self.select_color_var(SILHOUETTE)
+        w.scene.item_clicked.emit((4, 2), Qt.NoModifier)
+        self.visual_control(self.TITLE).setText("Bar")
+        housing_settings = {
+            **self.DEFAULTS, "k_min": 3, "k_max": 5, "color_by_silhouette": True,
+            "selection": [(4, 2)], "visual_settings": {self.TITLE: "Bar"}}
+        self.assert_settings(housing_settings)
+
+        # known data
+        for _ in range(2):
+            self.send_and_wait(self.iris)
+            self.assert_settings(iris_settings)
+            self.send_and_wait(housing)
+            self.assert_settings(housing_settings)
+
+        # defaults were not changed
+        self.send_and_wait(Table("heart_disease"))
+        self.assert_settings(self.DEFAULTS)
+
+    def test_settings_without_data(self):
+        self.send_and_wait(self.iris)
+        settings = self.change_settings()
+        self.send_and_wait(None)
+        self.assert_settings(self.DEFAULTS)
+        self.send_and_wait(self.iris)
+        self.assert_settings(settings)
+
+    def test_similar_domain_is_unseen(self):
+        self.send_and_wait(self.iris)
+        self.change_settings()
+        attrs = self.iris.domain.attributes
+        for domain in (
+                Domain(attrs[:3], self.iris.domain.class_var),
+                Domain(attrs[::-1], self.iris.domain.class_var),
+                Domain(attrs, None),
+                Domain(attrs, self.iris.domain.class_var,
+                       [ContinuousVariable("foo")])):
+            self.send_and_wait(self.iris.transform(domain))
+            self.assert_settings(self.DEFAULTS)
+
+    def test_same_domain_different_data(self):
+        self.send_and_wait(self.iris)
+        settings = self.change_settings()
+        # the same data from another source
+        self.send_and_wait(Table.from_numpy(
+            self.iris.domain, self.iris.X.copy(), self.iris.Y.copy()))
+        self.assert_settings(settings)
+        # other instances: clusters are not the same
+        self.send_and_wait(self.iris[::2])
+        self.assert_settings({**settings, "selection": []})
+
+    def test_features_checksum(self):
+        data = self.iris
+        checksum = features_checksum(data)
+        self.assertEqual(features_checksum(data.copy()), checksum)
+        self.assertNotEqual(features_checksum(data[:-1]), checksum)
+        self.assertNotEqual(features_checksum(data[::-1]), checksum)
+        sparse = data.to_sparse()
+        self.assertEqual(features_checksum(sparse),
+                         features_checksum(data.to_sparse()))
+        self.assertNotEqual(features_checksum(sparse),
+                            features_checksum(data[:-1].to_sparse()))
+
+    def test_sparse_data_restores_selection(self):
+        w = self.widget
+        sparse = self.iris.to_sparse()
+        self.send_and_wait(sparse)
+        w.scene.item_clicked.emit((3, 1), Qt.NoModifier)
+        self.send_and_wait(Table("housing"))
+        self.send_and_wait(sparse)
+        self.assertEqual(w.selected, {(3, 1)})
+
+    def test_change_data_while_clustering(self):
+        self.send_and_wait(self.iris)
+        settings = self.change_settings()
+        # data is replaced before the restored selection is applied
+        self.send_signal(self.widget.Inputs.data, Table("housing"))
+        self.send_signal(self.widget.Inputs.data, self.iris)
+        self.send_signal(self.widget.Inputs.data, Table("housing"))
+        self.send_and_wait(self.iris)
+        self.assert_settings(settings)
+
+        # ... or the workflow is saved
+        self.send_signal(self.widget.Inputs.data, Table("housing"))
+        self.send_signal(self.widget.Inputs.data, self.iris)
+        stored = self.widget.settingsHandler.pack_data(self.widget)
+        self.assertEqual(
+            self.saved_value(stored, "selection"), settings["selection"])
+        self.wait_until_finished()
+
+    def test_restoring_clusters_once(self):
+        w = self.widget
+        self.send_and_wait(self.iris)
+        self.change_settings()
+        self.send_and_wait(Table("housing"))
+        with patch.object(w, "start", wraps=w.start) as start:
+            self.send_and_wait(self.iris)
+            start.assert_called_once()
+            self.assertEqual(start.call_args[0][-1], [11, 12, 13])
+
+    def test_contexts_in_saved_workflow(self):
+        from orangecanvas.scheme.readwrite import literal_dumps, literal_loads
+        w = self.widget
+        housing = Table("housing")
+        self.send_and_wait(self.iris)
+        iris_settings = self.change_settings()
+        self.send_and_wait(housing)
+        self.set_k(3, 5)
+        self.visual_control(self.TITLE).setText("Bar")
+        housing_settings = {**self.DEFAULTS, "k_min": 3, "k_max": 5,
+                            "visual_settings": {self.TITLE: "Bar"}}
+
+        packed = w.settingsHandler.pack_data(w)
+        self.assertEqual(len(packed["context_settings"]), 2)
+        stored = literal_loads(literal_dumps(packed))
+        # saving does not affect the widget
+        self.assert_settings(housing_settings)
+        self.set_k(4, 6)
+        self.assertEqual(self.saved_value(packed, "k_min"), 3)
+
+        w2 = self.create_widget(OWKMeansFlow, stored_settings=stored)
+        self.assert_settings(self.DEFAULTS, w2)
+        for data, settings in ((self.iris, iris_settings),
+                               (Table("heart_disease"), self.DEFAULTS),
+                               (housing, housing_settings),
+                               (self.iris, iris_settings)):
+            self.send_signal(w2.Inputs.data, data, widget=w2)
+            self.wait_until_finished(w2)
+            self.assert_settings(settings, w2)
+        w2.onDeleteWidget()
+
+    def test_contexts_in_new_widget(self):
+        # As in other widgets, new widgets know contexts from removed widgets,
+        # except for settings that are saved only with the workflow
+        w = self.widget
+        w2 = self.create_widget(OWKMeansFlow)
+        with tempfile.TemporaryDirectory() as tmp:
+            filename = os.path.join(tmp, "settings.pickle")
+            for handler in (w.settingsHandler, w2.settingsHandler):
+                handler._get_settings_filename = lambda: filename
+            self.send_and_wait(self.iris)
+            settings = self.change_settings()
+            w.saveSettings()
+            w2.settingsHandler.read_defaults()
+        for data, expected in (
+                (Table("housing"), self.DEFAULTS),
+                (self.iris, {**settings, "selection": [], "visual_settings": {}})):
+            self.send_signal(w2.Inputs.data, data, widget=w2)
+            self.wait_until_finished(w2)
+            self.assert_settings(expected, w2)
+        w2.onDeleteWidget()
+
+    def test_reset_restored_visual_settings(self):
+        from AnyQt.QtWidgets import QDialogButtonBox
+        w = self.widget
+        self.send_and_wait(self.iris)
+        settings = self.change_settings()
+        stored = w.settingsHandler.pack_data(w)
+        w = self.create_widget(OWKMeansFlow, stored_settings=stored)
+        self.send_signal(w.Inputs.data, self.iris, widget=w)
+        self.wait_until_finished(w)
+        self.assert_settings(settings, w)
+        buttons = w._visual_settings_dlg.findChild(QDialogButtonBox)
+        buttons.button(QDialogButtonBox.Reset).click()
+        self.assertEqual(w.scene.title, "")
+        self.assertEqual(w.color_map, DEFAULT_COLOR_MAP)
+        self.assertEqual(w.palette, PALETTE_FROM_DATA)
+        w.onDeleteWidget()
+
+    def test_unavailable_font(self):
+        w = self.widget
+        self.send_and_wait(self.iris)
+        key = ("Fonts", "Font family", "Font family")
+        w.visual_settings = {key: "No such font", self.TITLE: "Foo"}
+        self.send_and_wait(Table("housing"))
+        self.send_and_wait(self.iris)
+        self.assertEqual(w.scene.title, "Foo")
+        self.assertEqual(w.scene.font_family, w._visual_defaults[key])
+
+    def test_migrate_settings(self):
+        legacy = {
+            "k_min": 3, "k_max": 6, "min_flow_size": 5,
+            "bar_height_percent": 150, "spacing_percent": 80,
+            "order_color_by_relevance": True, "show_silhouette": True,
+            "show_legend": False, "color_feature_name": "petal width",
+            "color_by_silhouette": False, "selection": [(4, 1), (6, 2)],
+            "visual_settings": {self.TITLE: "Foo", self.COLOR_MAP: "Viridis"}}
+        self.assertEqual(set(legacy), set(self.DEFAULTS))
+        stored = {**legacy, "controlAreaVisible": False, "__version__": 1,
+                  "visual_settings": {  # name of color map was changed
+                      self.TITLE: "Foo",
+                      ("Colors", "Color map", "Color map"): "Viridis"}}
+
+        # saved again before it receives any data
+        w = self.create_widget(OWKMeansFlow, stored_settings=stored)
+        self.assertFalse(w.controlAreaVisible)
+        stored = w.settingsHandler.pack_data(w)
+        w.onDeleteWidget()
+
+        w = self.create_widget(OWKMeansFlow, stored_settings=stored)
+        self.send_signal(w.Inputs.data, None, widget=w)
+        for data, settings in ((self.iris, legacy),
+                               (Table("housing"), self.DEFAULTS),
+                               (self.iris, legacy)):
+            self.send_signal(w.Inputs.data, data, widget=w)
+            self.wait_until_finished(w)
+            self.assert_settings(settings, w)
+        self.assertEqual(w.legacy_settings, {})
+        w.onDeleteWidget()
 
     def test_send_report(self):
         self.widget.send_report()
