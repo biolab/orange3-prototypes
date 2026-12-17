@@ -38,7 +38,7 @@ Data Subset
 
 Instances from the *Data Subset* input are marked in the diagram. The hatched part at the bottom of each box shows the proportion of the cluster's instances that are in the subset, and a darker strand within a flow shows how many of the flow's instances are in the subset. Tooltips give the exact numbers. Hatching does not change the colors of boxes, so the subset can be compared with any variable chosen in *Color*. The subset does not affect the clustering, the selection or the outputs.
 
-The subset must come from the same data as the *Data* input, for instance from a selection in another widget: instances are matched by their identity, not by their values. The widget shows a warning if some or all subset instances do not appear in the input data. See the last of the [examples](#examples) below.
+The subset must come from the same data as the *Data* input, for instance from a selection in another widget: instances are matched by their identity, not by their values. The widget shows a warning if some or all subset instances do not appear in the input data. See the last two [examples](#examples) below.
 
 Silhouette
 ----------
@@ -61,11 +61,17 @@ Already for k=2, k-means separates flowers with short petals (blue), which turn 
 
 In the second example, we passed the *zoo* dataset to **k-Means Flow** and the selected data to a [Data Table](https://orangedatamining.com/widget-catalog/data/datatable/). All features in *zoo* are categorical; the widget one-hot encodes them before clustering. We again turned on *Show silhouette scores* and colored the clusters by *Silhouette*, with red for the most coherent and blue for the least coherent clusters.
 
-The silhouette scores of clusterings are highest, 0.40, for k from 4 to 6. Mammals form the most coherent cluster already at k=2 and stay together up to k=6; at k=7 they split into subgroups, and the coherence of the largest one drops. At k=6, the least coherent cluster (dark blue) contains ten animals that k-means could not place elsewhere: amphibians, reptiles and a scorpion. The Data Table lists them.
+The silhouette scores of clusterings are highest, 0.40, for k=4 and k=5. Mammals form the most coherent cluster already at k=2 and mostly stay together up to k=6; at k=7 they split into two groups, both less coherent. Also at k=7, the least coherent cluster (dark blue), which we selected, contains eight animals that k-means could not place elsewhere: amphibians, reptiles and a scorpion. The Data Table lists them.
 
 ![](images/kmeans-flow-zoo.png)
 
-The third example uses the *Data Subset* input to compare the clusters with groups found by another method. We loaded the *Employee attrition* data from the [Datasets](https://orangedatamining.com/widget-catalog/data/datasets/) widget and passed it to **k-Means Flow** and to [t-SNE](https://orangedatamining.com/widget-catalog/unsupervised/tsne/). In t-SNE, colored by *Department*, we selected the large group of employees from *Sales*, and sent the selected data to **k-Means Flow** as a data subset. We colored the clusters by *YearsInCurrentRole*.
+In the third example, we used the *Data Subset* input to trace a group found by another method through the clusters. We passed the *zoo* dataset from the [Datasets](https://orangedatamining.com/widget-catalog/data/datasets/) widget to **k-Means Flow** and to [t-SNE](https://orangedatamining.com/widget-catalog/unsupervised/tsne/). In t-SNE, we selected a well-separated group of 20 animals and sent the selected data to **k-Means Flow** as a data subset. We set the number of clusters to range from 2 to 5 and colored the clusters by *type*.
+
+The hatched parts and the dark strands within flows show where the selected animals go. They stay together for all k. At k=2, they are a part of the large cluster with all animals that are not mammals, and at k=3 they share a cluster mostly with insects. From k=4 on, they form a cluster almost on their own: the cluster is nearly entirely hatched, and its red color shows that it consists of birds. The only other animal in it is a tortoise. Here, t-SNE and k-means agree: both recognize birds as a distinct group.
+
+![](images/kmeans-flow-subset-zoo.png)
+
+In the last example, the groups found by the two methods differ. We loaded the *Employee attrition* data from the [Datasets](https://orangedatamining.com/widget-catalog/data/datasets/) widget and passed it to **k-Means Flow** and to [t-SNE](https://orangedatamining.com/widget-catalog/unsupervised/tsne/). In t-SNE, colored by *Department*, we selected the large group of employees from *Sales*, and sent the selected data to **k-Means Flow** as a data subset. We colored the clusters by *YearsInCurrentRole*.
 
 The hatched parts show that the selected group does not match any cluster. At k=6, the selected employees represent between a quarter and a third of four of the clusters, and are rare in the remaining two, the first and the third from the top. These two contain mostly managers, directors and other senior employees, those with many years in their current role (dark red) and those who took it more recently (blue). While t-SNE separates the employees by department, k-means groups them by seniority and time spent in the role.
 
